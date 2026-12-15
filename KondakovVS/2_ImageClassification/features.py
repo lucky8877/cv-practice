@@ -77,40 +77,50 @@ class OrbExtractor(ClassicalExtractor): # ORB пишет результаты к
 class CnnExtractorBase(FeatureExtractor): # класс для извлечения признаков при помощи ResNet50 or EfficientNet-B0
     def __init__(self):
         import torch
+        from torchvision.models.feature_extraction import create_feature_extractor
 
         self.torch = torch
         torch.set_num_threads(min(4, torch.get_num_threads()))
-        self.network, weights = self.load_network() # вычисляем признаки и инфу о весах
-        self.network.eval() # переключаем в режим применения а не обучения
-        self.transform = weights.transforms() # правила подготовки фото для подобранных весов
+        model, weights = self.load_network()
+        # Просим torchvision вернуть выход конкретного блока, а не ответ классификатора
+        self.network = create_feature_extractor(model, return_nodes={self.layer_name: "feature_map"}) # выход feature_map на заданном слое 
+        self.network.eval()
+        self.transform = weights.transforms()
 
     @abstractmethod
     def load_network(self):
-        """Вернуть часть сети до классификации и описание её готовых весов."""
+        """Загрузить модель и вернуть её вместе с настройками предобученных весов."""
 
     def detect_and_compute(self, image):
         from PIL import Image
 
-        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB) # BGR -> RGB
-        batch = self.transform(Image.fromarray(rgb)).unsqueeze(0) # создаем Pillow изображение, подготовливаем и добавляем размер 1 в начало (сеть ожидает размер в начале)
-        with self.torch.inference_mode(): # режим использованиия
-            feature_map = self.network(batch)[0] # пропускаем фото через сеть и берем резульат единств. фото ((2048 - кол-во чисел в каждой позиции, 7, 7 - сетка на выходе сети))
-        channels = feature_map.shape[0] # кол-во карт которые вернула нейросеть (карта это отдельный канал признаков в виде сетки)
-        return feature_map.permute(1, 2, 0).reshape(-1, channels).numpy() # делаем строка столбец канал, разворачиваем в обычную таблицу
+        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        batch = self.transform(Image.fromarray(rgb)).unsqueeze(0)  # пачка из одного фото [размер пачки, каналы, высота, ширина].
+        with self.torch.inference_mode():
+            feature_map = self.network(batch)["feature_map"][0]  # прямой проход по сети, получаем тензор из словаря, выкидываем ось батча
+        channels, height, width = feature_map.shape
+        # (C,H,W) -> (H,W,C)
+        # переводим оси H,W в одну ось для передачи в BoW. было матрица 7 на 7 где в каждой клетке 2048 чисел (после permute), а стало 49 строк по 2048 чисел
+        # каждая строка это дескриптор одного участка 
+        descriptors = feature_map.permute(1, 2, 0).reshape(height * width, channels)
+        return descriptors.cpu().numpy() # переводим в numpy
 
 
 class ResNet50Extractor(CnnExtractorBase): # реснет50 но берем только часть которая вычисляет признаки
+    layer_name = "layer4" # режем дальше потому что дальше идут слои avgpool, fc. avgpool схлопывает сетку 7 на 7 в один вектор, а fc делает класссификацию. 
+
     def load_network(self):
         from torchvision.models import ResNet50_Weights, resnet50
 
         weights = ResNet50_Weights.IMAGENET1K_V1 # веса полученные при обучении ResNet50 на ImageNet
-        model = resnet50(weights=weights)
-        return self.torch.nn.Sequential(*list(model.children())[:-2]), weights # откидываем оценки классов и возвращаем только признаки
+        return resnet50(weights=weights), weights
 
 
 class EfficientNetExtractor(CnnExtractorBase):
+    layer_name = "features.8" # дальше avgpool, classifier 
+
     def load_network(self):
         from torchvision.models import EfficientNet_B0_Weights, efficientnet_b0
 
         weights = EfficientNet_B0_Weights.IMAGENET1K_V1
-        return efficientnet_b0(weights=weights).features, weights
+        return efficientnet_b0(weights=weights), weights

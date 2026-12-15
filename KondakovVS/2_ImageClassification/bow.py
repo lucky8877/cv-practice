@@ -4,8 +4,9 @@ import logging
 
 import joblib
 import numpy as np
-from sklearn.cluster import MiniBatchKMeans
+from sklearn.cluster import KMeans
 from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import pairwise_distances_argmin
 from sklearn.svm import SVC
 from threadpoolctl import threadpool_limits
 
@@ -13,43 +14,47 @@ from features import FEATURE_NAMES
 
 
 class BagOfWords:
-    def __init__(self, feature, words, classifier): # Создаём объекты K-средних и классификатора, пока без обучения
-        self.feature = feature # каким методом получены признаки
-        self.vocabulary = MiniBatchKMeans(n_clusters=words, n_init=3, random_state=42) # Настраиваем K-средних (задаем ему параметры, но без данных)
-        if classifier == "svm":
-            self.classifier = SVC(C=10, class_weight="balanced")
+    def __init__(self, feature, words, classifier):
+        self.feature = feature # способ извелечения признаков
+        self.words = words # кол-во визуальных слов в словаре
+        self.vocabulary = None  # После обучения здесь будет таблица центров
+        if classifier == "svm": # метод опорных векторов
+            self.classifier = SVC(C=10, class_weight="balanced") # штраф за ошибку и веса для каждого ккласса (чем реже тем больше)
         else:
             self.classifier = RandomForestClassifier(
                 n_estimators=150, class_weight="balanced", random_state=42
-            )
+            ) # кол-во деревьев, веса для каждого клаасса, фиксирует генератор случ. чисел
 
-    def build_vocabulary(self, descriptors): # собираем признаки со всех фото и строим словарь
-        random = np.random.default_rng(42)
-        selected = []
-        for rows in descriptors: # перебираем фото
-            if len(rows):
-                indices = random.choice(len(rows), size=min(40, len(rows)), replace=False) # Случайно выбираем номера до 40 строк с признаками, без повторов
-                selected.append(rows[indices])
-        total = sum(len(rows) for rows in selected)
-        if total < self.vocabulary.n_clusters:
+    def build_vocabulary(self, descriptors): # построение словаря визуальных слов
+        tables = [rows for rows in descriptors if len(rows)] # берем только непустые таблицы признаков
+        total = sum(len(rows) for rows in tables) # считаем сколько всего признаков в таблицах
+        if total < self.words: # если признаков меньше чем слов в словаре, то не получится построить словарь
             raise ValueError(f"Для словаря доступно {total} признаков. Уменьшите --words или добавьте фото с деталями.")
 
+        all_descriptors = np.concatenate(tables, axis=0) # конкатенируем все таблицы признаков в одну таблицу
+        logging.info("Дескрипторов для K-средних: %d; длина одного: %d.", *all_descriptors.shape)
+        kmeans = KMeans(n_clusters=self.words, n_init=1, random_state=42) # кол-во слов в словаре, одна инициализация
         with threadpool_limits(limits=4):
-            self.vocabulary.fit(np.vstack(selected)) # построение словаря (соединяем выбранные строки в одну таблицу и группируем похожие)
+            kmeans.fit(all_descriptors) # строим словарь визуальных слов (центры от каждой группы похожих дескрипторов)
+        if len(np.unique(kmeans.labels_)) != self.words:
+            raise ValueError("Не получилось заполнить все группы. Уменьшите --words или добавьте разные фото.")
+        self.vocabulary = kmeans.cluster_centers_ # таблица центров кластеров 
 
     def histogram(self, descriptors): # строим гистограмму (берем описание деталей одного фото и возвращаем долю деталей каждого типа)
-        size = self.vocabulary.n_clusters
+        if self.vocabulary is None:
+            raise ValueError("Словарь ещё не построен. Сначала обучите или загрузите модель.")
+        size = len(self.vocabulary)
         if not len(descriptors):
             return np.zeros(size, dtype=np.float32)
-        word_ids = self.vocabulary.predict(descriptors) # Для каждого признака находим номер ближайшего центра группы
+        word_ids = pairwise_distances_argmin(descriptors, self.vocabulary) # номер ближайшего слова словаря для дескрипторра
         counts = np.bincount(word_ids, minlength=size) # считаем сколько раз встретился каждый номер
         return counts.astype(np.float32) / len(word_ids) # переводим в доли
 
-    def fit(self, descriptors, labels): # Обучаем модель по таблицам признаков и списку правильных ответов
+    def fit(self, descriptors, labels): # Обучаем модель, дескрипторы, имена классов
         if len(set(labels)) < 2:
             raise ValueError("Для обучения нужны фотографии хотя бы двух классов.")
-        logging.info("Строим словарь из %d визуальных слов.", self.vocabulary.n_clusters)
-        self.build_vocabulary(descriptors)
+        logging.info("Строим словарь из %d визуальных слов.", self.words)
+        self.build_vocabulary(descriptors) # строим словарь
         logging.info("Строим гистограммы и обучаем классификатор.")
         with threadpool_limits(limits=4):
             histograms = [self.histogram(rows) for rows in descriptors]
@@ -66,9 +71,10 @@ class BagOfWords:
     @classmethod
     def load_model(cls, path):
         saved = joblib.load(path)
-        if saved["feature"] not in FEATURE_NAMES or saved.get("spatial", False):
-            raise ValueError("Эта модель от старого эксперимента. Выберите актуальный файл или запустите train.")
-        model = cls(saved["feature"], saved["vocabulary"].n_clusters, "svm")
-        model.vocabulary = saved["vocabulary"]
+        vocabulary = saved["vocabulary"]
+        if saved["feature"] not in FEATURE_NAMES or not isinstance(vocabulary, np.ndarray):
+            raise ValueError("Файл модели от предыдущей версии. Обучите модель заново командой train.")
+        model = cls(saved["feature"], len(vocabulary), "svm")
+        model.vocabulary = vocabulary
         model.classifier = saved["classifier"]
         return model
