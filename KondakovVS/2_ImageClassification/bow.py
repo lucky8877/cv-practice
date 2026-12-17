@@ -14,8 +14,9 @@ from features import FEATURE_NAMES
 
 
 class BagOfWords:
-    def __init__(self, feature, words, classifier):
+    def __init__(self, feature, words, classifier, layer=None):
         self.feature = feature # способ извелечения признаков
+        self.layer = layer # слой нейросети (None = слой по умолчанию)
         self.words = words # кол-во визуальных слов в словаре
         self.vocabulary = None  # После обучения здесь будет таблица центров
         if classifier == "svm": # метод опорных векторов
@@ -65,7 +66,7 @@ class BagOfWords:
 
     def save_model(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        joblib.dump(dict(feature=self.feature, vocabulary=self.vocabulary,
+        joblib.dump(dict(feature=self.feature, layer=self.layer, vocabulary=self.vocabulary,
                          classifier=self.classifier), path)
 
     @classmethod
@@ -74,7 +75,7 @@ class BagOfWords:
         vocabulary = saved["vocabulary"]
         if saved["feature"] not in FEATURE_NAMES or not isinstance(vocabulary, np.ndarray):
             raise ValueError("Файл модели от предыдущей версии. Обучите модель заново командой train.")
-        model = cls(saved["feature"], len(vocabulary), "svm")
+        model = cls(saved["feature"], len(vocabulary), "svm", saved.get("layer"))
         model.vocabulary = vocabulary
         model.classifier = saved["classifier"]
         return model

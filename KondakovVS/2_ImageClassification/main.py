@@ -23,6 +23,8 @@ def cli_argument_parser():
     train.add_argument("--feature", choices=FEATURE_NAMES, default="sift")
     train.add_argument("--words", type=int, default=128, help="Размер словаря")
     train.add_argument("--classifier", choices=("svm", "forest"), default="svm")
+    train.add_argument("--layer", default=None,
+                       help="Слой нейросети для извлечения признаков (по умолчанию layer4 / features.8)")
 
     test = modes.add_parser("test", help="Посчитать долю верных ответов на test")
     test.add_argument("--data", type=Path, required=True, help="Папка с выборками")
@@ -72,14 +74,18 @@ def extract_samples(samples, extractor): # пара признак фото
 def run_train(args):
     if args.words < 2:
         raise ValueError("Укажите --words не меньше 2.")
+    if args.layer and args.feature not in ("resnet50", "efficientnet_b0"):
+        logging.warning("--layer применим только к resnet50 и efficientnet_b0: для классических признаков он игнорируется.")
     samples = NnsuDataLoader(args.data).samples("trainval") # получаем путь к фото и класс
-    extractor = FeatureExtractor.create(args.feature)
+    extractor = FeatureExtractor.create(args.feature, args.layer)
+    if getattr(extractor, "layer_name", None):
+        logging.info("Признаки берутся с слоя: %s", extractor.layer_name)
     descriptors = [] # признаки
     labels = [] # правиотные ответы
     for rows, label in extract_samples(samples, extractor):
         descriptors.append(rows)
         labels.append(label)
-    model = BagOfWords(args.feature, args.words, args.classifier)
+    model = BagOfWords(args.feature, args.words, args.classifier, args.layer)
     model.fit(descriptors, labels)
     model.save_model(args.model)
     logging.info("Модель сохранена: %s", args.model.resolve())
@@ -91,7 +97,7 @@ def run_test(args): # проверяем обученную модель на ф
     unknown = {label for _, label in samples} - set(model.classifier.classes_)
     if unknown:
         raise ValueError(f"В тестовой выборке есть классы, которых не было при обучении: {sorted(unknown)}")
-    extractor = FeatureExtractor.create(model.feature)
+    extractor = FeatureExtractor.create(model.feature, model.layer)
     with threadpool_limits(limits=4):
         histograms, labels = [], []
         for rows, label in extract_samples(samples, extractor):
@@ -104,7 +110,7 @@ def run_test(args): # проверяем обученную модель на ф
 
 def run_predict(args):
     model = BagOfWords.load_model(args.model)
-    extractor = FeatureExtractor.create(model.feature) # способ извлечения признаков 
+    extractor = FeatureExtractor.create(model.feature, model.layer) # способ извлечения признаков и слой
     image = read_image(args.image)
     descriptors = extractor.detect_and_compute(image) # описания участков
     if not len(descriptors):

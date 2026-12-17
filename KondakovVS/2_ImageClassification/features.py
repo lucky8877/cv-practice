@@ -23,14 +23,17 @@ class FeatureExtractor(ABC): # класс для выбора способа и�
         """Вернуть таблицу, в которой каждая строка описывает один участок фото."""
 
     @staticmethod
-    def create(name):
+    def create(name, layer=None): # layer - имя слоя нейросети (None = слой по умолчанию)
         extractors = {
             "sift": SiftExtractor,
             "orb": OrbExtractor,
             "resnet50": ResNet50Extractor,
             "efficientnet_b0": EfficientNetExtractor,
         }
-        return extractors[name]()
+        extractor = extractors[name]
+        if issubclass(extractor, CnnExtractorBase): # имя слоя задаётся только для нейросетей
+            return extractor(layer)
+        return extractor()
 
 
 class ClassicalExtractor(FeatureExtractor): # перевод в оттенки серого для sift и orb, уменьшение размера до 640 пикселей по длинной стороне
@@ -75,15 +78,26 @@ class OrbExtractor(ClassicalExtractor): # ORB пишет результаты к
 
 
 class CnnExtractorBase(FeatureExtractor): # класс для извлечения признаков при помощи ResNet50 or EfficientNet-B0
-    def __init__(self):
+    layer_name = None # значение по умолчанию задаёт подкласс; можно переопределить в конструкторе
+
+    def __init__(self, layer_name=None): # layer_name - имя слоя, с которого берём признаки
         import torch
         from torchvision.models.feature_extraction import create_feature_extractor
 
         self.torch = torch
         torch.set_num_threads(min(4, torch.get_num_threads()))
+        self.layer_name = layer_name or self.layer_name # аргумент конструктора важнее слоя по умолчанию
+        if not self.layer_name:
+            raise ValueError("Не задано имя слоя для извлечения признаков.")
         model, weights = self.load_network()
         # Просим torchvision вернуть выход конкретного блока, а не ответ классификатора
-        self.network = create_feature_extractor(model, return_nodes={self.layer_name: "feature_map"}) # выход feature_map на заданном слое 
+        try:
+            self.network = create_feature_extractor(model, return_nodes={self.layer_name: "feature_map"})
+        except (KeyError, ValueError, RuntimeError) as error:
+            raise ValueError(
+                f"Слой {self.layer_name!r} не найден в сети. "
+                "Проверьте --layer (например, layer4 или features.8)."
+            ) from error
         self.network.eval()
         self.transform = weights.transforms()
 
